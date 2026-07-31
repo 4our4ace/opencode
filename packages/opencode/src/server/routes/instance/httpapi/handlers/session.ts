@@ -25,6 +25,7 @@ import { InstanceHttpApi } from "../api"
 import {
   CommandPayload,
   DiffQuery,
+  GoalAmendPayload,
   ForkPayload,
   GoalSetPayload,
   GoalUpdatePayload,
@@ -127,6 +128,19 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return g
     })
 
+    const goalAmend = Effect.fn("SessionHttpApi.goalAmend")(function* (ctx: {
+      params: { sessionID: SessionID }
+      payload: typeof GoalAmendPayload.Type
+    }) {
+      yield* requireSession(ctx.params.sessionID)
+      const g = yield* goalSvc.amend({ sessionID: ctx.params.sessionID, text: ctx.payload.text })
+      if (!g) return yield* notFound("Goal not found")
+      // Do not cancel an in-flight turn. An existing pursuit joins this update on
+      // its next turn; an idle active goal starts pursuing immediately.
+      if (g.status === "active") yield* startGoalPursuit(ctx.params.sessionID)
+      return g
+    })
+
     const goalUpdate = Effect.fn("SessionHttpApi.goalUpdate")(function* (ctx: {
       params: { sessionID: SessionID }
       payload: typeof GoalUpdatePayload.Type
@@ -154,6 +168,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
 
     const goalClear = Effect.fn("SessionHttpApi.goalClear")(function* (ctx: { params: { sessionID: SessionID } }) {
       yield* requireSession(ctx.params.sessionID)
+      yield* promptSvc.cancel(ctx.params.sessionID)
       yield* goalSvc.clear(ctx.params.sessionID)
       return true
     })
@@ -502,6 +517,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       .handle("updatePart", updatePart)
       .handle("goal", goalGet)
       .handle("goalSet", goalSet)
+      .handle("goalAmend", goalAmend)
       .handle("goalUpdate", goalUpdate)
       .handle("goalClear", goalClear)
   }),

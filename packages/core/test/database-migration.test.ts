@@ -15,6 +15,7 @@ import eventSourcedSessionInputMigration from "@opencode-ai/core/database/migrat
 import contextEpochAgentMigration from "@opencode-ai/core/database/migration/20260605042240_add_context_epoch_agent"
 import simplifyIntegrationCredentialsMigration from "@opencode-ai/core/database/migration/20260611192811_lush_chimera"
 import goalMigration from "@opencode-ai/core/database/migration/20260618064913_cultured_red_wolf"
+import goalAmendmentsMigration from "@opencode-ai/core/database/migration/20260731120000_session_goal_amendments"
 import { ProjectV2 } from "@opencode-ai/core/project"
 import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { AbsolutePath } from "@opencode-ai/core/schema"
@@ -179,6 +180,29 @@ describe("DatabaseMigration", () => {
         expect(yield* db.get(sql`SELECT id FROM migration WHERE id = ${goalMigration.id}`)).toEqual({
           id: goalMigration.id,
         })
+      }),
+    )
+  })
+
+  test("persists goal amendments in insertion order and cascades them with the session", async () => {
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        yield* db.run(sql`PRAGMA foreign_keys = ON`)
+        yield* db.run(sql`CREATE TABLE session (id text PRIMARY KEY)`)
+
+        yield* DatabaseMigration.applyOnly(db, [goalAmendmentsMigration])
+        yield* db.run(sql`INSERT INTO session (id) VALUES ('session')`)
+        yield* db.run(
+          sql`INSERT INTO goal_amendment (session_id, text, time_created) VALUES ('session', 'first', 1), ('session', 'second', 2)`,
+        )
+        expect(yield* db.all(sql`SELECT text FROM goal_amendment ORDER BY id`)).toEqual([
+          { text: "first" },
+          { text: "second" },
+        ])
+
+        yield* db.run(sql`DELETE FROM session WHERE id = 'session'`)
+        expect(yield* db.all(sql`SELECT text FROM goal_amendment`)).toEqual([])
       }),
     )
   })

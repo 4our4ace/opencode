@@ -1284,6 +1284,28 @@ function createLayer(input: StreamInput) {
                           const goal = input.sdk.session.goal
                           const parsed = parseGoalCommand(command.arguments)
                           switch (parsed.action) {
+                            case "amend": {
+                              if (!parsed.text) throw new Error("Usage: /goal amend <text>")
+                              // Invoke the goal amendment endpoint directly rather than
+                              // sending a normal prompt. The generated SDK does not yet
+                              // expose this newly-added endpoint.
+                              const http = goal as unknown as {
+                                client: {
+                                  post(input: {
+                                    url: string
+                                    body: { text: string }
+                                    headers: { "Content-Type": string }
+                                  }): Promise<{ data?: unknown; error?: unknown }>
+                                }
+                              }
+                              const response = await http.client.post({
+                                url: `/session/${sessionID}/goal/amend`,
+                                body: { text: parsed.text },
+                                headers: { "Content-Type": "application/json" },
+                              })
+                              if (response.error) throw response.error
+                              return
+                            }
                             case "clear":
                               await goal.clear({ sessionID }, { throwOnError: true })
                               return

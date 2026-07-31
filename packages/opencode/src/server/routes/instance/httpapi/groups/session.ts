@@ -79,6 +79,9 @@ export const GoalSetPayload = Schema.Struct({
   text: Schema.String,
   budgetTokens: Schema.optional(Schema.Number),
 })
+export const GoalAmendPayload = Schema.Struct({
+  text: Schema.String,
+})
 export const GoalUpdatePayload = Schema.Struct({
   text: Schema.optional(Schema.String),
   status: Schema.optional(Goal.Status),
@@ -114,6 +117,7 @@ export const SessionPaths = {
   deletePart: `${root}/:sessionID/message/:messageID/part/:partID`,
   updatePart: `${root}/:sessionID/message/:messageID/part/:partID`,
   goal: `${root}/:sessionID/goal`,
+  goalAmend: `${root}/:sessionID/goal/amend`,
 } as const
 
 export const SessionApi = HttpApi.make("session")
@@ -466,7 +470,7 @@ export const SessionApi = HttpApi.make("session")
              description: "Retrieve the active goal for a session, if any.",
            }),
          ),
-         HttpApiEndpoint.post("goalSet", SessionPaths.goal, {
+          HttpApiEndpoint.post("goalSet", SessionPaths.goal, {
            params: { sessionID: SessionID },
            query: WorkspaceRoutingQuery,
            payload: GoalSetPayload,
@@ -478,7 +482,20 @@ export const SessionApi = HttpApi.make("session")
              summary: "Set session goal",
              description: "Create or replace the persisted goal for a session.",
            }),
-         ),
+          ),
+          HttpApiEndpoint.post("goalAmend", SessionPaths.goalAmend, {
+            params: { sessionID: SessionID },
+            query: WorkspaceRoutingQuery,
+            payload: GoalAmendPayload,
+            success: described(Goal.Info, "Session goal"),
+            error: [HttpApiError.BadRequest, ApiNotFoundError],
+          }).annotateMerge(
+            OpenApi.annotations({
+              identifier: "session.goal.amend",
+              summary: "Amend session goal",
+              description: "Append an amendment to the persisted session goal.",
+            }),
+          ),
          HttpApiEndpoint.patch("goalUpdate", SessionPaths.goal, {
            params: { sessionID: SessionID },
            query: WorkspaceRoutingQuery,

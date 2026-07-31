@@ -32,10 +32,22 @@ describe("Goal", () => {
         expect(set.text).toBe("ship the feature")
         expect(set.budgetTokens).toBe(1000)
         expect(set.tokensUsed).toBe(0)
+        expect(set.amendments).toEqual([])
 
         const got = yield* goals.get(sessionID)
         expect(got?.text).toBe("ship the feature")
         expect(got?.status).toBe("active")
+      }),
+    ),
+  )
+
+  it.instance("appends amendments in order and clears them when replacing the goal", () =>
+    withGoal(({ goals, sessionID }) =>
+      Effect.gen(function* () {
+        yield* goals.set({ sessionID, text: "initial" })
+        expect((yield* goals.amend({ sessionID, text: "first" }))?.amendments).toEqual(["first"])
+        expect((yield* goals.amend({ sessionID, text: "second" }))?.amendments).toEqual(["first", "second"])
+        expect((yield* goals.set({ sessionID, text: "replacement" })).amendments).toEqual([])
       }),
     ),
   )

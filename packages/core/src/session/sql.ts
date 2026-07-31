@@ -136,6 +136,20 @@ export const GoalTable = sqliteTable(
   (table) => [index("goal_session_idx").on(table.session_id)],
 )
 
+export const GoalAmendmentTable = sqliteTable(
+  "goal_amendment",
+  {
+    id: integer().primaryKey({ autoIncrement: true }),
+    session_id: text()
+      .$type<SessionSchema.ID>()
+      .notNull()
+      .references(() => SessionTable.id, { onDelete: "cascade" }),
+    text: text().notNull(),
+    time_created: integer().notNull(),
+  },
+  (table) => [index("goal_amendment_session_id_id_idx").on(table.session_id, table.id)],
+)
+
 export const SessionMessageTable = sqliteTable(
   "session_message",
   {

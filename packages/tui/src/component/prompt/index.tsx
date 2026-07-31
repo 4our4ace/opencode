@@ -289,6 +289,26 @@ export function Prompt(props: PromptProps) {
     const client = sdk.client.session.goal
     const parsed = parseGoalCommand(args)
     const seed = (next: Goal | null | undefined) => sync.set("session_goal", sessionID, next ?? undefined)
+    const amend = async (text: string) => {
+      // The runtime endpoint is intentionally invoked directly rather than
+      // submitted as a normal session prompt. The generated SDK does not yet
+      // expose this newly-added endpoint.
+      const http = client as unknown as {
+        client: {
+          post(input: { url: string; body: { text: string }; headers: { "Content-Type": string } }): Promise<{
+            data?: Goal
+            error?: unknown
+          }>
+        }
+      }
+      const response = await http.client.post({
+        url: `/session/${sessionID}/goal/amend`,
+        body: { text },
+        headers: { "Content-Type": "application/json" },
+      })
+      if (response.error || !response.data) throw response.error ?? new Error("Goal amendment failed")
+      return response.data
+    }
     try {
       switch (parsed.action) {
         case "show": {
@@ -322,6 +342,14 @@ export function Prompt(props: PromptProps) {
         case "update":
           seed((await client.update({ sessionID, text: parsed.text }, { throwOnError: true })).data)
           toast.show({ message: "Goal updated", variant: "info" })
+          return
+        case "amend":
+          if (!parsed.text) {
+            toast.show({ message: 'Usage: /goal amend "additional instruction"', variant: "error" })
+            return
+          }
+          seed(await amend(parsed.text))
+          toast.show({ message: "Goal amended", variant: "info" })
           return
         case "set":
           if (!parsed.text) {

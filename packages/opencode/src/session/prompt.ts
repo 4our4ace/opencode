@@ -84,21 +84,14 @@ function isOrphanedInterruptedTool(part: SessionV1.ToolPart) {
   return part.state.status === "error" && part.state.metadata?.interrupted === true
 }
 
-// Default token budget applied to goal pursuit when the goal has no explicit
-// budgetTokens, so "pursue until done" can never run away unbounded. Per-turn
-// input/output/cache tokens are summed (each turn re-sends context, which is the
-// real billed cost). A hard step cap backstops the loop if usage can't be read.
-const GOAL_DEFAULT_BUDGET_TOKENS = 200_000
-const GOAL_MAX_STEPS = 50
-
 export interface Interface {
   readonly cancel: (sessionID: SessionID) => Effect.Effect<void>
   readonly prompt: (input: PromptInput) => Effect.Effect<SessionV1.WithParts, Image.Error>
   /**
    * Autonomously drive the session toward its active goal: take turns until the
-   * model marks the goal complete, the goal is paused, the token budget is
-   * exhausted, or a hard step cap is reached. Safe to call repeatedly — only one
-   * pursuit runs per session at a time.
+   * model marks the goal complete, the goal is paused, an explicit token budget
+   * is exhausted, or a turn is cancelled or fails. Safe to call repeatedly — only
+   * one pursuit runs per session at a time.
    */
   readonly pursue: (input: { sessionID: SessionID }) => Effect.Effect<void>
   readonly loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts>
@@ -1355,7 +1348,7 @@ export const layer = Layer.effect(
             const goal = Option.isSome(g) ? g.value : undefined
             let goalBlock: string | undefined
             if (goal) {
-              goalBlock = `<session-goal>\ntext: ${goal.text}\nstatus: ${goal.status}\n${goal.budgetTokens ? `budgetTokens: ${goal.budgetTokens}\n` : ""}${goal.verification ? `verification: ${goal.verification}\n` : ""}</session-goal>`
+              goalBlock = `<session-goal>\ntext: ${goal.text}\n${goal.amendments.length ? `amendments:\n${goal.amendments.map((amendment, index) => `${index + 1}. ${amendment}`).join("\n")}\n` : ""}status: ${goal.status}\n${goal.budgetTokens !== undefined ? `budgetTokens: ${goal.budgetTokens}\n` : ""}${goal.verification ? `verification: ${goal.verification}\n` : ""}</session-goal>`
             }
             const system = [
               ...(goalBlock ? [goalBlock] : []),
@@ -1447,22 +1440,20 @@ export const layer = Layer.effect(
         yield* Effect.ensuring(
           Effect.gen(function* () {
             let step = 0
-            while (step < GOAL_MAX_STEPS) {
+            while (true) {
               const goal = yield* goals.get(input.sessionID)
               // Stop when the goal is gone or no longer active (completed/paused).
               if (!goal || goal.status !== "active") break
-              // Stop when the (default or explicit) token budget is spent; pause so
-              // it does not immediately re-trigger and the user can resume/raise it.
-              const budget = goal.budgetTokens ?? GOAL_DEFAULT_BUDGET_TOKENS
-              if (goal.tokensUsed >= budget) {
+              // Explicit budgets stop pursuit; omitted budgets are unlimited.
+              if (goal.budgetTokens !== undefined && goal.tokensUsed >= goal.budgetTokens) {
                 yield* goals.pause(input.sessionID)
                 break
               }
 
               const text =
                 step === 0
-                  ? `You are now autonomously pursuing this session's goal:\n\n${goal.text}\n\nWork toward it using the available tools. When it is fully achieved, call the goal tool with action "complete" and a concise verification of what was accomplished. If you become blocked or need input from the user, call the goal tool with action "pause".`
-                  : `The session goal is not yet complete:\n\n${goal.text}\n\nKeep working toward it. When it is done, call the goal tool with action "complete" (include a short verification). If you are blocked, call it with action "pause".`
+                  ? `You are now autonomously pursuing this session's goal:\n\n${goal.text}${goal.amendments.length ? `\n\nAmendments:\n${goal.amendments.map((amendment, index) => `${index + 1}. ${amendment}`).join("\n")}` : ""}\n\nWork toward it using the available tools. When it is fully achieved, call the goal tool with action "complete" and a concise verification of what was accomplished. If you become blocked or need input from the user, call the goal tool with action "pause".`
+                  : `The session goal is not yet complete:\n\n${goal.text}${goal.amendments.length ? `\n\nAmendments:\n${goal.amendments.map((amendment, index) => `${index + 1}. ${amendment}`).join("\n")}` : ""}\n\nKeep working toward it. When it is done, call the goal tool with action "complete" (include a short verification). If you are blocked, call it with action "pause".`
 
               const start = Date.now()
               const result = yield* prompt({
@@ -1470,7 +1461,7 @@ export const layer = Layer.effect(
                 parts: [{ type: "text", text }],
               }).pipe(Effect.catch(() => Effect.succeed(undefined)))
               // A failed/interrupted turn ends the pursuit rather than spinning.
-              if (!result) break
+              if (!result || (result.info.role === "assistant" && result.info.error)) break
 
               const info = result.info
               if (info.role === "assistant" && info.tokens) {

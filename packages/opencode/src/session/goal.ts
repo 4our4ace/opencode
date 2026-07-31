@@ -2,8 +2,8 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionID } from "./schema"
 import { Effect, Layer, Context, Schema } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
-import { eq } from "drizzle-orm"
-import { GoalTable } from "@opencode-ai/core/session/sql"
+import { asc, eq } from "drizzle-orm"
+import { GoalAmendmentTable, GoalTable } from "@opencode-ai/core/session/sql"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { EventV2 } from "@opencode-ai/core/event"
 
@@ -12,6 +12,7 @@ export type Status = Schema.Schema.Type<typeof Status>
 
 export const Info = Schema.Struct({
   text: Schema.String.annotate({ description: "The active goal for this session" }),
+  amendments: Schema.Array(Schema.String).annotate({ description: "Ordered amendments to the goal" }),
   status: Status,
   budgetTokens: Schema.optional(Schema.Number).annotate({ description: "Optional token budget for the goal" }),
   tokensUsed: Schema.Number,
@@ -35,6 +36,7 @@ export const Event = {
 
 export interface Interface {
   readonly set: (input: { sessionID: SessionID; text: string; budgetTokens?: number }) => Effect.Effect<Info>
+  readonly amend: (input: { sessionID: SessionID; text: string }) => Effect.Effect<Info | undefined>
   readonly update: (input: {
     sessionID: SessionID
     text?: string
@@ -59,16 +61,27 @@ export const layer = Layer.effect(
 
     const now = () => Date.now()
 
-    const read = (sessionID: SessionID) =>
-      db
+    const read = Effect.fn("Goal.read")(function* (sessionID: SessionID) {
+      const goal = yield* db
         .select()
         .from(GoalTable)
         .where(eq(GoalTable.session_id, sessionID))
         .get()
         .pipe(Effect.orDie)
+      if (!goal) return undefined
+      const amendments = yield* db
+        .select()
+        .from(GoalAmendmentTable)
+        .where(eq(GoalAmendmentTable.session_id, sessionID))
+        .orderBy(asc(GoalAmendmentTable.id))
+        .all()
+        .pipe(Effect.orDie)
+      return { ...goal, amendments: amendments.map((amendment) => amendment.text) }
+    })
 
     const toInfo = (row: {
       text: string
+      amendments: ReadonlyArray<string>
       status: string
       budget_tokens: number | null
       tokens_used: number
@@ -79,6 +92,7 @@ export const layer = Layer.effect(
       verification: string | null
     }): Info => ({
       text: row.text,
+      amendments: row.amendments,
       status: row.status as Status,
       budgetTokens: row.budget_tokens ?? undefined,
       tokensUsed: row.tokens_used,
@@ -95,38 +109,67 @@ export const layer = Layer.effect(
     const set = Effect.fn("Goal.set")(function* (input: { sessionID: SessionID; text: string; budgetTokens?: number }) {
       const ts = now()
       yield* db
-        .insert(GoalTable)
-        .values({
-          session_id: input.sessionID,
-          text: input.text,
-          status: "active",
-          budget_tokens: input.budgetTokens ?? null,
-          tokens_used: 0,
-          time_ms: 0,
-          started_at: ts,
-          paused_at: null,
-          completed_at: null,
-          verification: null,
-          time_created: ts,
-          time_updated: ts,
-        })
-        .onConflictDoUpdate({
-          target: GoalTable.session_id,
-          set: {
-            text: input.text,
-            status: "active",
-            budget_tokens: input.budgetTokens ?? null,
-            paused_at: null,
-            completed_at: null,
-            verification: null,
-            time_updated: ts,
-          },
-        })
-        .run()
+        .transaction((tx) =>
+          Effect.gen(function* () {
+            yield* tx.delete(GoalAmendmentTable).where(eq(GoalAmendmentTable.session_id, input.sessionID)).run()
+            yield* tx
+              .insert(GoalTable)
+              .values({
+                session_id: input.sessionID,
+                text: input.text,
+                status: "active",
+                budget_tokens: input.budgetTokens ?? null,
+                tokens_used: 0,
+                time_ms: 0,
+                started_at: ts,
+                paused_at: null,
+                completed_at: null,
+                verification: null,
+                time_created: ts,
+                time_updated: ts,
+              })
+              .onConflictDoUpdate({
+                target: GoalTable.session_id,
+                set: {
+                  text: input.text,
+                  status: "active",
+                  budget_tokens: input.budgetTokens ?? null,
+                  paused_at: null,
+                  completed_at: null,
+                  verification: null,
+                  time_updated: ts,
+                },
+              })
+              .run()
+          }),
+        )
         .pipe(Effect.orDie)
       const row = yield* read(input.sessionID)
-      const info = row ? toInfo(row) : ({ text: input.text, status: "active", tokensUsed: 0, timeMs: 0, startedAt: ts } as Info)
+      const info = row
+        ? toInfo(row)
+        : ({ text: input.text, amendments: [], status: "active", tokensUsed: 0, timeMs: 0, startedAt: ts } as Info)
       yield* publish(input.sessionID, info)
+      return info
+    })
+
+    const amend = Effect.fn("Goal.amend")(function* (input: { sessionID: SessionID; text: string }) {
+      const amended = yield* db
+        .transaction((tx) =>
+          Effect.gen(function* () {
+            const current = yield* tx.select().from(GoalTable).where(eq(GoalTable.session_id, input.sessionID)).get()
+            if (!current || !["active", "paused", "completed"].includes(current.status)) return false
+            yield* tx
+              .insert(GoalAmendmentTable)
+              .values({ session_id: input.sessionID, text: input.text, time_created: now() })
+              .run()
+            return true
+          }),
+        )
+        .pipe(Effect.orDie)
+      if (!amended) return undefined
+      const row = yield* read(input.sessionID)
+      const info = row ? toInfo(row) : undefined
+      if (info) yield* publish(input.sessionID, info)
       return info
     })
 
@@ -177,7 +220,14 @@ export const layer = Layer.effect(
     })
 
     const clear = Effect.fn("Goal.clear")(function* (sessionID: SessionID) {
-      yield* db.delete(GoalTable).where(eq(GoalTable.session_id, sessionID)).run().pipe(Effect.orDie)
+      yield* db
+        .transaction((tx) =>
+          Effect.gen(function* () {
+            yield* tx.delete(GoalAmendmentTable).where(eq(GoalAmendmentTable.session_id, sessionID)).run()
+            yield* tx.delete(GoalTable).where(eq(GoalTable.session_id, sessionID)).run()
+          }),
+        )
+        .pipe(Effect.orDie)
       yield* publish(sessionID, undefined)
     })
 
@@ -208,7 +258,7 @@ export const layer = Layer.effect(
       if (row) yield* publish(input.sessionID, toInfo(row))
     })
 
-    return Service.of({ set, update, pause, resume, clear, get, recordUsage })
+    return Service.of({ set, amend, update, pause, resume, clear, get, recordUsage })
   }),
 )
 
