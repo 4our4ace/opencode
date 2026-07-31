@@ -68,7 +68,7 @@ describe("SessionGoal", () => {
       yield* goals.clear(sessionID)
       expect(yield* goals.get(sessionID)).toBeUndefined()
       expect(yield* db.select().from(GoalAmendmentTable).all().pipe(Effect.orDie)).toEqual([])
-      expect(published.map((event) => event.data.goal?.amendments ?? null)).toEqual([
+      expect(published.map((event) => (event.data as { goal?: SessionGoal.Info | null }).goal?.amendments ?? null)).toEqual([
         [],
         ["First amendment"],
         ["First amendment", "Second amendment"],

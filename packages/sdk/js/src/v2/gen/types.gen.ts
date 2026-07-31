@@ -674,6 +674,10 @@ export type Goal = {
    * The active goal for this session
    */
   text: string
+  /**
+   * Ordered amendments to the goal
+   */
+  amendments: Array<string>
   status: "active" | "paused" | "completed"
   /**
    * Optional token budget for the goal
@@ -2808,11 +2812,15 @@ export type EffectHttpApiErrorForbidden = {
   _tag: "Forbidden"
 }
 
-export type Goal3 = {
+export type Goal4 = {
   /**
    * The active goal for this session
    */
   text: string
+  /**
+   * Ordered amendments to the goal
+   */
+  amendments: Array<string>
   status: "active" | "paused" | "completed"
   /**
    * Optional token budget for the goal
@@ -4978,7 +4986,7 @@ export type EventGoalUpdated = {
   type: "goal.updated"
   properties: {
     sessionID: string
-    goal: Goal3
+    goal: Goal4
   }
 }
 
@@ -8744,6 +8752,42 @@ export type SessionGoalSetResponses = {
 }
 
 export type SessionGoalSetResponse = SessionGoalSetResponses[keyof SessionGoalSetResponses]
+
+export type SessionGoalAmendData = {
+  body?: {
+    text: string
+  }
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/goal/amend"
+}
+
+export type SessionGoalAmendErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type SessionGoalAmendError = SessionGoalAmendErrors[keyof SessionGoalAmendErrors]
+
+export type SessionGoalAmendResponses = {
+  /**
+   * Session goal
+   */
+  200: Goal
+}
+
+export type SessionGoalAmendResponse = SessionGoalAmendResponses[keyof SessionGoalAmendResponses]
 
 export type SyncStartData = {
   body?: never

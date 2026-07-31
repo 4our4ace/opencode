@@ -1173,6 +1173,29 @@ const scenarios: Scenario[] = [
       check(body.text === "set via post", "set should return the goal with text")
     }),
   http.protected
+    .post("/session/{sessionID}/goal/amend", "session.goal.amend")
+    .mutating()
+    .seeded((ctx) =>
+      Effect.gen(function* () {
+        const session = yield* ctx.session({ title: "Goal amend session" })
+        yield* ctx.goals(session.id, { text: "initial goal" })
+        return { session }
+      }),
+    )
+    .at((ctx) => ({
+      path: route("/session/{sessionID}/goal/amend", { sessionID: ctx.state.session.id }),
+      headers: ctx.headers(),
+      body: { text: "keep the API backwards compatible" },
+    }))
+    .json(200, (body) => {
+      object(body)
+      check(body.text === "initial goal", "amend should preserve the base goal")
+      check(
+        Array.isArray(body.amendments) && body.amendments[0] === "keep the API backwards compatible",
+        "amend should return the appended instruction",
+      )
+    }),
+  http.protected
     .patch("/session/{sessionID}/goal", "session.goal.update")
     .mutating()
     .seeded((ctx) =>

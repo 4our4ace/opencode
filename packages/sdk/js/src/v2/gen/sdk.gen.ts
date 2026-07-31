@@ -189,6 +189,8 @@ import type {
   SessionForkResponses,
   SessionGetErrors,
   SessionGetResponses,
+  SessionGoalAmendErrors,
+  SessionGoalAmendResponses,
   SessionGoalClearErrors,
   SessionGoalClearResponses,
   SessionGoalGetErrors,
@@ -3489,6 +3491,45 @@ export class Goal extends HeyApiClient {
     )
     return (options?.client ?? this.client).post<SessionGoalSetResponses, SessionGoalSetErrors, ThrowOnError>({
       url: "/session/{sessionID}/goal",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
+  /**
+   * Amend session goal
+   *
+   * Append an amendment to the persisted session goal.
+   */
+  public amend<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+      text?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "text" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<SessionGoalAmendResponses, SessionGoalAmendErrors, ThrowOnError>({
+      url: "/session/{sessionID}/goal/amend",
       ...options,
       ...params,
       headers: {
