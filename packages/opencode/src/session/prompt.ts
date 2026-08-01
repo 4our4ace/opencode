@@ -61,6 +61,7 @@ import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
+import { CodexSession } from "@/codex/session"
 
 // @ts-ignore
 globalThis.AI_SDK_LOG_WARNINGS = false
@@ -89,9 +90,8 @@ export interface Interface {
   readonly prompt: (input: PromptInput) => Effect.Effect<SessionV1.WithParts, Image.Error>
   /**
    * Autonomously drive the session toward its active goal: take turns until the
-   * model marks the goal complete, the goal is paused, an explicit token budget
-   * is exhausted, or a turn is cancelled or fails. Safe to call repeatedly — only
-   * one pursuit runs per session at a time.
+   * user pauses or clears it, or a turn is cancelled or fails. Safe to call
+   * repeatedly — only one pursuit runs per session at a time.
    */
   readonly pursue: (input: { sessionID: SessionID }) => Effect.Effect<void>
   readonly loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts>
@@ -136,7 +136,194 @@ export const layer = Layer.effect(
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service
+    const codex = Option.getOrUndefined(yield* Effect.serviceOption(CodexSession.Service))
     const { db } = database
+    const codexAssistants = new Map<
+      SessionID,
+      {
+        assistant: SessionV1.Assistant
+        text?: SessionV1.TextPart
+        reasoning?: SessionV1.ReasoningPart
+        tools: Map<string, SessionV1.ToolPart>
+      }
+    >()
+    if (codex) {
+      yield* codex.subscribe(({ sessionID, event }) =>
+        Effect.gen(function* () {
+          if (event.type === "started") {
+            const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
+            const parent = (yield* sessions.messages({ sessionID, limit: 1 }).pipe(Effect.orDie))[0]
+            const anchor = parent
+              ? parent.info
+              : yield* Effect.gen(function* () {
+                  // Native goal turns have no OpenCode user turn. This local-only,
+                  // synthetic anchor satisfies the legacy assistant parent invariant
+                  // and is never sent through CodexSession.turn.
+                  const user: SessionV1.User = {
+                    id: MessageID.ascending(),
+                    sessionID,
+                    role: "user",
+                    agent: session.agent ?? "codex",
+                    model: {
+                      providerID: session.model?.providerID ?? ProviderV2.ID.make("codex"),
+                      modelID: session.model?.id ?? ModelV2.ID.make("codex"),
+                    },
+                    time: { created: Date.now() },
+                  }
+                  yield* sessions.updateMessage(user)
+                  yield* sessions.updatePart({
+                    id: PartID.ascending(),
+                    sessionID,
+                    messageID: user.id,
+                    type: "text",
+                    text: "Native Codex goal control anchor.",
+                    synthetic: true,
+                    ignored: true,
+                  } satisfies SessionV1.TextPart)
+                  return user
+                })
+            const assistant: SessionV1.Assistant = {
+              id: MessageID.ascending(),
+              sessionID,
+              parentID: anchor.id,
+              role: "assistant",
+              mode: session.agent ?? "codex",
+              agent: session.agent ?? "codex",
+              cost: 0,
+              path: { cwd: session.directory, root: session.directory },
+              time: { created: Date.now() },
+              tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+              modelID: session.model?.id ?? ModelV2.ID.make("codex"),
+              providerID: session.model?.providerID ?? ProviderV2.ID.make("codex"),
+            }
+            codexAssistants.set(sessionID, { assistant, tools: new Map() })
+            yield* sessions.updateMessage(assistant)
+            yield* status.set(sessionID, { type: "busy" })
+            return
+          }
+
+          if (event.type === "goal") {
+            if (!event.goal) return yield* goals.clear(sessionID)
+            const projected = yield* goals.set({
+              sessionID,
+              text: event.goal.objective,
+              budgetTokens: event.goal.tokenBudget,
+            })
+            const status =
+              event.goal.status === "active" ? "active" : event.goal.status === "complete" ? "completed" : "paused"
+            if (status !== "active") yield* goals.update({ sessionID, status })
+            return
+          }
+          const current = codexAssistants.get(sessionID)
+          if (!current) return
+          if (event.type === "text" || event.type === "message") {
+            current.text = current.text
+              ? { ...current.text, text: event.type === "text" ? current.text.text + event.text : event.text }
+              : {
+                  id: PartID.ascending(),
+                  sessionID,
+                  messageID: current.assistant.id,
+                  type: "text",
+                  text: event.text,
+                }
+            yield* sessions.updatePart(current.text)
+            return
+          }
+          if (event.type === "reasoning" || event.type === "plan") {
+            current.reasoning = current.reasoning
+              ? { ...current.reasoning, text: current.reasoning.text + event.text }
+              : {
+                  id: PartID.ascending(),
+                  sessionID,
+                  messageID: current.assistant.id,
+                  type: "reasoning",
+                  text: event.text,
+                  time: { start: Date.now() },
+                }
+            yield* sessions.updatePart(current.reasoning)
+            return
+          }
+          if (event.type === "command" || event.type === "file") {
+            const tool = event.type === "command" ? "bash" : "edit"
+            const output = event.type === "command" ? event.output : event.patch
+            const existing = current.tools.get(event.itemID)
+            const part: SessionV1.ToolPart =
+              event.status === "started"
+                ? existing
+                  ? existing.state.status === "running"
+                    ? {
+                        ...existing,
+                        state: {
+                          ...existing.state,
+                          metadata: {
+                            ...existing.state.metadata,
+                            output: `${existing.state.metadata?.output ?? ""}${output ?? ""}`,
+                          },
+                        },
+                      }
+                    : existing
+                  : {
+                      id: PartID.ascending(),
+                      sessionID,
+                      messageID: current.assistant.id,
+                      type: "tool",
+                      callID: event.itemID,
+                      tool,
+                      state: {
+                        status: "running",
+                        input: event.type === "command" ? { command: event.command ?? "" } : {},
+                        title: event.type === "command" ? event.command : "Applying file changes",
+                        metadata: output ? { output } : undefined,
+                        time: { start: Date.now() },
+                      },
+                    }
+                : {
+                    ...(existing ?? {
+                      id: PartID.ascending(),
+                      sessionID,
+                      messageID: current.assistant.id,
+                      type: "tool" as const,
+                      callID: event.itemID,
+                      tool,
+                    }),
+                    state:
+                      event.status === "failed"
+                        ? {
+                            status: "error",
+                            input: event.type === "command" ? { command: event.command ?? "" } : {},
+                            error: output ?? "Codex tool failed",
+                            time: { start: Date.now(), end: Date.now() },
+                          }
+                        : {
+                            status: "completed",
+                            input: event.type === "command" ? { command: event.command ?? "" } : {},
+                            output: output ?? "",
+                            title: event.type === "command" ? (event.command ?? "Command") : "Applied file changes",
+                            metadata: {},
+                            time: { start: Date.now(), end: Date.now() },
+                          },
+                  }
+            current.tools.set(event.itemID, part)
+            yield* sessions.updatePart(part)
+            return
+          }
+          if (event.type === "completed" || event.type === "failed") {
+            current.assistant.finish =
+              event.type === "failed" ? "error" : event.status === "interrupted" ? "abort" : "stop"
+            if (event.type === "failed") {
+              current.assistant.error = MessageV2.fromError(new Error(event.message), {
+                providerID: current.assistant.providerID,
+              })
+            }
+            current.assistant.time.completed = Date.now()
+            codexAssistants.delete(sessionID)
+            yield* sessions.updateMessage(current.assistant)
+            yield* sessions.touch(sessionID)
+            yield* status.set(sessionID, { type: "idle" })
+          }
+        }),
+      )
+    }
     const ops = Effect.fn("SessionPrompt.ops")(function* () {
       return {
         cancel: (sessionID: SessionID) => cancel(sessionID),
@@ -1118,6 +1305,8 @@ export const layer = Layer.effect(
       "SessionPrompt.prompt",
     )(function* (input: PromptInput) {
       const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+      const binding = codex ? yield* codex.get(input.sessionID) : undefined
+      if (binding && codex) return yield* codexPrompt(input, session, codex)
       yield* revert.cleanup(session)
       const message = yield* createUserMessage(input)
       yield* sessions.touch(input.sessionID)
@@ -1135,6 +1324,189 @@ export const layer = Layer.effect(
       return yield* loop({ sessionID: input.sessionID })
     })
 
+    const codexPrompt = Effect.fn("SessionPrompt.codexPrompt")(function* (
+      input: PromptInput,
+      session: Session.Info,
+      codex: CodexSession.Interface,
+    ) {
+      if (input.noReply) throw new Error("Codex-bound sessions do not support steering prompts")
+      if (input.tools) throw new Error("Codex-bound sessions do not support tool configuration")
+      if (input.parts.length === 0 || input.parts.some((part) => part.type !== "text" || part.synthetic)) {
+        throw new Error("Codex-bound sessions currently support explicit text-only prompts")
+      }
+      if ((yield* status.get(input.sessionID)).type !== "idle") {
+        throw new Error("Codex-bound sessions currently support prompts only while idle")
+      }
+
+      const now = Date.now()
+      const model =
+        input.model ??
+        (session.model
+          ? { providerID: session.model.providerID, modelID: session.model.id }
+          : { providerID: ProviderV2.ID.make("codex"), modelID: ModelV2.ID.make("codex") })
+      const user: SessionV1.User = {
+        id: input.messageID ?? MessageID.ascending(),
+        sessionID: input.sessionID,
+        role: "user",
+        time: { created: now },
+        agent: input.agent ?? session.agent ?? "codex",
+        model,
+      }
+      yield* sessions.updateMessage(user)
+      const userParts = input.parts.map((part) => ({
+        ...part,
+        id: PartID.ascending(),
+        messageID: user.id,
+        sessionID: input.sessionID,
+      })) as SessionV1.TextPart[]
+      for (const part of userParts) yield* sessions.updatePart(part)
+
+      const assistant: SessionV1.Assistant = {
+        id: MessageID.ascending(),
+        sessionID: input.sessionID,
+        parentID: user.id,
+        role: "assistant",
+        mode: user.agent,
+        agent: user.agent,
+        cost: 0,
+        path: { cwd: session.directory, root: session.directory },
+        time: { created: Date.now() },
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        modelID: user.model.modelID,
+        providerID: user.model.providerID,
+      }
+      yield* sessions.updateMessage(assistant)
+      let text: SessionV1.TextPart | undefined
+      let reasoning: SessionV1.ReasoningPart | undefined
+      const tools = new Map<string, SessionV1.ToolPart>()
+      yield* status.set(input.sessionID, { type: "busy" })
+      yield* codex
+        .turn({
+          sessionID: input.sessionID,
+          text: userParts.map((part) => part.text).join("\n"),
+          onEvent: (event) =>
+            Effect.gen(function* () {
+              if (event.type === "text") {
+                text = text
+                  ? { ...text, text: text.text + event.text }
+                  : {
+                      id: PartID.ascending(),
+                      sessionID: input.sessionID,
+                      messageID: assistant.id,
+                      type: "text",
+                      text: event.text,
+                    }
+                yield* sessions.updatePart(text)
+              }
+              if (event.type === "message") {
+                text = text
+                  ? { ...text, text: event.text }
+                  : {
+                      id: PartID.ascending(),
+                      sessionID: input.sessionID,
+                      messageID: assistant.id,
+                      type: "text",
+                      text: event.text,
+                    }
+                yield* sessions.updatePart(text)
+              }
+              if (event.type === "reasoning" || event.type === "plan") {
+                reasoning = reasoning
+                  ? { ...reasoning, text: reasoning.text + event.text }
+                  : {
+                      id: PartID.ascending(),
+                      sessionID: input.sessionID,
+                      messageID: assistant.id,
+                      type: "reasoning",
+                      text: event.text,
+                      time: { start: Date.now() },
+                    }
+                yield* sessions.updatePart(reasoning)
+              }
+              if (event.type === "command" || event.type === "file") {
+                const output = event.type === "command" ? event.output : event.patch
+                const command = event.type === "command" ? event.command : undefined
+                const old = tools.get(event.itemID)
+                const part: SessionV1.ToolPart =
+                  event.status === "started"
+                    ? old
+                      ? old.state.status === "running"
+                        ? {
+                            ...old,
+                            state: {
+                              ...old.state,
+                              metadata: {
+                                ...old.state.metadata,
+                                output: `${old.state.metadata?.output ?? ""}${output ?? ""}`,
+                              },
+                            },
+                          }
+                        : old
+                      : {
+                          id: PartID.ascending(),
+                          sessionID: input.sessionID,
+                          messageID: assistant.id,
+                          type: "tool",
+                          callID: event.itemID,
+                          tool: event.type === "command" ? "bash" : "edit",
+                          state: {
+                            status: "running",
+                            input: event.type === "command" ? { command: command ?? "" } : {},
+                            title: command,
+                            metadata: output ? { output } : undefined,
+                            time: { start: Date.now() },
+                          },
+                        }
+                    : {
+                        ...(old ?? {
+                          id: PartID.ascending(),
+                          sessionID: input.sessionID,
+                          messageID: assistant.id,
+                          type: "tool" as const,
+                          callID: event.itemID,
+                          tool: event.type === "command" ? "bash" : "edit",
+                        }),
+                        state:
+                          event.status === "failed"
+                            ? {
+                                status: "error",
+                                input: event.type === "command" ? { command: command ?? "" } : {},
+                                error: output ?? "Codex tool failed",
+                                time: { start: Date.now(), end: Date.now() },
+                              }
+                            : {
+                                status: "completed",
+                                input: event.type === "command" ? { command: command ?? "" } : {},
+                                output: output ?? "",
+                                title: command ?? "Applied file changes",
+                                metadata: {},
+                                time: { start: Date.now(), end: Date.now() },
+                              },
+                      }
+                tools.set(event.itemID, part)
+                yield* sessions.updatePart(part)
+              }
+              if (event.type === "failed") {
+                assistant.finish = "error"
+                assistant.error = MessageV2.fromError(new Error(event.message), { providerID: assistant.providerID })
+              }
+            }),
+        })
+        .pipe(
+          Effect.catch(Effect.die),
+          Effect.ensuring(
+            Effect.gen(function* () {
+              assistant.finish ??= "stop"
+              assistant.time.completed = Date.now()
+              yield* sessions.updateMessage(assistant)
+              yield* sessions.touch(input.sessionID)
+              yield* status.set(input.sessionID, { type: "idle" })
+            }),
+          ),
+        )
+      return { info: assistant, parts: text ? [text] : [] }
+    })
+
     const lastAssistant = Effect.fnUntraced(function* (sessionID: SessionID) {
       const match = yield* sessions.findMessage(sessionID, (m) => m.info.role !== "user").pipe(Effect.orDie)
       if (Option.isSome(match)) return match.value
@@ -1143,348 +1515,363 @@ export const layer = Layer.effect(
       throw new Error("Impossible")
     })
 
-    const runLoop: (sessionID: SessionID) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.run")(
-      function* (sessionID: SessionID) {
-        const ctx = yield* InstanceState.context
-        let structured: unknown
-        let step = 0
-        const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
+    const runLoop: (sessionID: SessionID, pursueGoal?: boolean) => Effect.Effect<SessionV1.WithParts> = Effect.fn(
+      "SessionPrompt.run",
+    )(function* (sessionID: SessionID, pursueGoal = false) {
+      const ctx = yield* InstanceState.context
+      let structured: unknown
+      let step = 0
+      const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
 
-        while (true) {
-          yield* status.set(sessionID, { type: "busy" })
-          yield* Effect.logInfo("loop", { "session.id": sessionID, step })
+      while (true) {
+        yield* status.set(sessionID, { type: "busy" })
+        yield* Effect.logInfo("loop", { "session.id": sessionID, step })
 
-          let msgs = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
-            Effect.provideService(Database.Service, database),
+        let msgs = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
+          Effect.provideService(Database.Service, database),
+        )
+
+        const { user: lastUser, assistant: lastAssistant, finished: lastFinished, tasks } = MessageV2.latest(msgs)
+
+        if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
+
+        if (pursueGoal && (yield* goals.get(sessionID))?.status !== "active") break
+
+        const lastAssistantMsg = msgs.findLast(
+          (msg) => msg.info.role === "assistant" && msg.info.id === lastAssistant?.id,
+        )
+        // Some providers return "stop" even when the assistant message contains
+        // tool calls. Keep the loop running so tool results can be sent back to
+        // the model, but ignore cleanup-marked interrupted orphans.
+        const hasToolCalls =
+          lastAssistantMsg?.parts.some(
+            (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
+          ) ?? false
+
+        if (
+          lastAssistant?.finish &&
+          !["tool-calls"].includes(lastAssistant.finish) &&
+          !hasToolCalls &&
+          lastUser.id < lastAssistant.id &&
+          !pursueGoal
+        ) {
+          const orphan = lastAssistantMsg?.parts.find(
+            (part): part is SessionV1.ToolPart => part.type === "tool" && isOrphanedInterruptedTool(part),
           )
-
-          const { user: lastUser, assistant: lastAssistant, finished: lastFinished, tasks } = MessageV2.latest(msgs)
-
-          if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
-
-          const lastAssistantMsg = msgs.findLast(
-            (msg) => msg.info.role === "assistant" && msg.info.id === lastAssistant?.id,
-          )
-          // Some providers return "stop" even when the assistant message contains
-          // tool calls. Keep the loop running so tool results can be sent back to
-          // the model, but ignore cleanup-marked interrupted orphans.
-          const hasToolCalls =
-            lastAssistantMsg?.parts.some(
-              (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
-            ) ?? false
-
-          if (
-            lastAssistant?.finish &&
-            !["tool-calls"].includes(lastAssistant.finish) &&
-            !hasToolCalls &&
-            lastUser.id < lastAssistant.id
-          ) {
-            const orphan = lastAssistantMsg?.parts.find(
-              (part): part is SessionV1.ToolPart => part.type === "tool" && isOrphanedInterruptedTool(part),
-            )
-            if (orphan) {
-              yield* Effect.logWarning("loop exit with orphaned interrupted tool", {
-                "session.id": sessionID,
-                messageID: lastAssistant.id,
-                tool: orphan.tool,
-                callID: orphan.callID,
-              })
-            }
-            yield* Effect.logInfo("exiting loop", { "session.id": sessionID })
-            break
-          }
-
-          step++
-          if (step === 1)
-            yield* title({
-              session,
-              modelID: lastUser.model.modelID,
-              providerID: lastUser.model.providerID,
-              history: msgs,
-            }).pipe(Effect.ignore, Effect.forkIn(scope))
-
-          const model = yield* getModel(lastUser.model.providerID, lastUser.model.modelID, sessionID)
-          const task = tasks.pop()
-
-          if (task?.type === "subtask") {
-            yield* handleSubtask({ task, model, lastUser, sessionID, session, msgs })
-            continue
-          }
-
-          if (task?.type === "compaction") {
-            const result = yield* compaction.process({
-              messages: msgs,
-              parentID: lastUser.id,
-              sessionID,
-              auto: task.auto,
-              overflow: task.overflow,
+          if (orphan) {
+            yield* Effect.logWarning("loop exit with orphaned interrupted tool", {
+              "session.id": sessionID,
+              messageID: lastAssistant.id,
+              tool: orphan.tool,
+              callID: orphan.callID,
             })
-            if (result === "stop") break
-            continue
           }
+          yield* Effect.logInfo("exiting loop", { "session.id": sessionID })
+          break
+        }
 
-          if (
-            lastFinished &&
-            lastFinished.summary !== true &&
-            (yield* compaction.isOverflow({ tokens: lastFinished.tokens, model }))
-          ) {
-            yield* compaction.create({ sessionID, agent: lastUser.agent, model: lastUser.model, auto: true })
-            continue
-          }
+        step++
+        if (step === 1)
+          yield* title({
+            session,
+            modelID: lastUser.model.modelID,
+            providerID: lastUser.model.providerID,
+            history: msgs,
+          }).pipe(Effect.ignore, Effect.forkIn(scope))
 
-          const agent = yield* agents.get(lastUser.agent)
-          if (!agent) {
-            const available = (yield* agents.list()).filter((a) => !a.hidden).map((a) => a.name)
-            const hint = available.length ? ` Available agents: ${available.join(", ")}` : ""
-            const error = new NamedError.Unknown({ message: `Agent not found: "${lastUser.agent}".${hint}` })
-            yield* events.publish(Session.Event.Error, { sessionID, error: error.toObject() })
-            throw error
-          }
-          const maxSteps = agent.steps ?? Infinity
-          const isLastStep = step >= maxSteps
-          msgs = yield* SessionReminders.apply({ messages: msgs, agent, session }).pipe(
-            Effect.provideService(RuntimeFlags.Service, flags),
-            Effect.provideService(FSUtil.Service, fsys),
-            Effect.provideService(Session.Service, sessions),
-          )
+        const model = yield* getModel(lastUser.model.providerID, lastUser.model.modelID, sessionID)
+        const task = tasks.pop()
 
-          const msg: SessionV1.Assistant = {
-            id: MessageID.ascending(),
-            parentID: lastUser.id,
-            role: "assistant",
-            mode: agent.name,
-            agent: agent.name,
-            variant: lastUser.model.variant,
-            path: { cwd: ctx.directory, root: ctx.worktree },
-            cost: 0,
-            tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-            modelID: model.id,
-            providerID: model.providerID,
-            time: { created: Date.now() },
-            sessionID,
-          }
-          yield* sessions.updateMessage(msg)
-
-          const finalizeInterruptedAssistant = Effect.gen(function* () {
-            if (msg.time.completed) return
-            msg.error ??= MessageV2.fromError(new DOMException("Aborted", "AbortError"), {
-              providerID: msg.providerID,
-              aborted: true,
-            })
-            msg.time.completed = Date.now()
-            yield* sessions.updateMessage(msg)
-          })
-
-          const handle = yield* processor
-            .create({
-              assistantMessage: msg,
-              sessionID,
-              model,
-            })
-            .pipe(Effect.onInterrupt(() => finalizeInterruptedAssistant))
-
-          const outcome: "break" | "continue" = yield* Effect.gen(function* () {
-            const lastUserMsg = msgs.findLast((m) => m.info.role === "user")
-            const bypassAgentCheck = lastUserMsg?.parts.some((p) => p.type === "agent") ?? false
-            const promptOps = yield* ops()
-
-            const tools = yield* SessionTools.resolve({
-              agent,
-              session,
-              model,
-              processor: handle,
-              bypassAgentCheck,
-              messages: msgs,
-              promptOps,
-            }).pipe(
-              Effect.provideService(Plugin.Service, plugin),
-              Effect.provideService(Permission.Service, permission),
-              Effect.provideService(ToolRegistry.Service, registry),
-              Effect.provideService(MCP.Service, mcp),
-              Effect.provideService(Truncate.Service, truncate),
-            )
-
-            if (lastUser.format?.type === "json_schema") {
-              tools["StructuredOutput"] = createStructuredOutputTool({
-                schema: lastUser.format.schema,
-                onSuccess(output) {
-                  structured = output
-                },
-              })
-            }
-
-            if (step === 1)
-              yield* summary.summarize({ sessionID, messageID: lastUser.id }).pipe(Effect.ignore, Effect.forkIn(scope))
-
-            if (step > 1 && lastFinished) {
-              for (const m of msgs) {
-                if (m.info.role !== "user" || m.info.id <= lastFinished.id) continue
-                for (const p of m.parts) {
-                  if (p.type !== "text" || p.ignored || p.synthetic) continue
-                  if (!p.text.trim()) continue
-                  p.text = [
-                    "<system-reminder>",
-                    "The user sent the following message:",
-                    p.text,
-                    "",
-                    "Please address this message and continue with your tasks.",
-                    "</system-reminder>",
-                  ].join("\n")
-                }
-              }
-            }
-
-            yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
-
-            const [skills, env, instructions, modelMsgs] = yield* Effect.all([
-              sys.skills(agent),
-              sys.environment(model),
-              instruction.system().pipe(Effect.orDie),
-              MessageV2.toModelMessagesEffect(msgs, model),
-            ])
-            // get() succeeds with `undefined` when no goal is set, so Effect.option
-            // yields some(undefined); unwrap to a plain value before reading fields.
-            const g = yield* goals.get(sessionID).pipe(Effect.option)
-            const goal = Option.isSome(g) ? g.value : undefined
-            let goalBlock: string | undefined
-            if (goal) {
-              goalBlock = `<session-goal>\ntext: ${goal.text}\n${goal.amendments.length ? `amendments:\n${goal.amendments.map((amendment, index) => `${index + 1}. ${amendment}`).join("\n")}\n` : ""}status: ${goal.status}\n${goal.budgetTokens !== undefined ? `budgetTokens: ${goal.budgetTokens}\n` : ""}${goal.verification ? `verification: ${goal.verification}\n` : ""}</session-goal>`
-            }
-            const system = [
-              ...(goalBlock ? [goalBlock] : []),
-              ...env,
-              ...instructions,
-              ...(skills ? [skills] : []),
-            ]
-            const format = lastUser.format ?? { type: "text" as const }
-            if (format.type === "json_schema") system.push(STRUCTURED_OUTPUT_SYSTEM_PROMPT)
-            const result = yield* handle.process({
-              user: lastUser,
-              agent,
-              permission: session.permission,
-              sessionID,
-              parentSessionID: session.parentID,
-              system,
-              messages: [...modelMsgs, ...(isLastStep ? [{ role: "assistant" as const, content: MAX_STEPS }] : [])],
-              tools,
-              model,
-              toolChoice: format.type === "json_schema" ? "required" : undefined,
-            })
-
-            if (structured !== undefined) {
-              handle.message.structured = structured
-              handle.message.finish = handle.message.finish ?? "stop"
-              yield* sessions.updateMessage(handle.message)
-              return "break" as const
-            }
-
-            const finished = handle.message.finish && !["tool-calls", "unknown"].includes(handle.message.finish)
-            if (finished && !handle.message.error) {
-              // Surface any content-filter finish (e.g. Anthropic stop_reason:
-              // refusal) as an error. These turns may have produced no visible
-              // output at all — previously the session went idle silently — or
-              // partial text that was cut off by the provider's filter.
-              if (handle.message.finish === "content-filter") {
-                handle.message.error = new SessionV1.ContentFilterError({
-                  message: "The response was blocked by the provider's content filter",
-                }).toObject()
-                yield* sessions.updateMessage(handle.message)
-                yield* events.publish(Session.Event.Error, { sessionID, error: handle.message.error })
-                return "break" as const
-              }
-              if (format.type === "json_schema") {
-                handle.message.error = new SessionV1.StructuredOutputError({
-                  message: "Model did not produce structured output",
-                  retries: 0,
-                }).toObject()
-                yield* sessions.updateMessage(handle.message)
-                return "break" as const
-              }
-            }
-
-            if (result === "stop") return "break" as const
-            if (result === "compact") {
-              yield* compaction.create({
-                sessionID,
-                agent: lastUser.agent,
-                model: lastUser.model,
-                auto: true,
-                overflow: !handle.message.finish,
-              })
-            }
-            return "continue" as const
-          }).pipe(
-            Effect.ensuring(instruction.clear(handle.message.id)),
-            Effect.onInterrupt(() => finalizeInterruptedAssistant),
-          )
-          if (outcome === "break") break
+        if (task?.type === "subtask") {
+          yield* handleSubtask({ task, model, lastUser, sessionID, session, msgs })
           continue
         }
 
-        yield* compaction.prune({ sessionID }).pipe(Effect.ignore, Effect.forkIn(scope))
-        return yield* lastAssistant(sessionID)
-      },
-    )
+        if (task?.type === "compaction") {
+          const result = yield* compaction.process({
+            messages: msgs,
+            parentID: lastUser.id,
+            sessionID,
+            auto: task.auto,
+            overflow: task.overflow,
+          })
+          if (result === "stop") break
+          continue
+        }
+
+        if (
+          lastFinished &&
+          lastFinished.summary !== true &&
+          (yield* compaction.isOverflow({ tokens: lastFinished.tokens, model }))
+        ) {
+          yield* compaction.create({ sessionID, agent: lastUser.agent, model: lastUser.model, auto: true })
+          continue
+        }
+
+        const agent = yield* agents.get(lastUser.agent)
+        if (!agent) {
+          const available = (yield* agents.list()).filter((a) => !a.hidden).map((a) => a.name)
+          const hint = available.length ? ` Available agents: ${available.join(", ")}` : ""
+          const error = new NamedError.Unknown({ message: `Agent not found: "${lastUser.agent}".${hint}` })
+          yield* events.publish(Session.Event.Error, { sessionID, error: error.toObject() })
+          throw error
+        }
+        const maxSteps = agent.steps ?? Infinity
+        const isLastStep = step >= maxSteps
+        msgs = yield* SessionReminders.apply({ messages: msgs, agent, session }).pipe(
+          Effect.provideService(RuntimeFlags.Service, flags),
+          Effect.provideService(FSUtil.Service, fsys),
+          Effect.provideService(Session.Service, sessions),
+        )
+
+        const msg: SessionV1.Assistant = {
+          id: MessageID.ascending(),
+          parentID: lastUser.id,
+          role: "assistant",
+          mode: agent.name,
+          agent: agent.name,
+          variant: lastUser.model.variant,
+          path: { cwd: ctx.directory, root: ctx.worktree },
+          cost: 0,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          modelID: model.id,
+          providerID: model.providerID,
+          time: { created: Date.now() },
+          sessionID,
+        }
+        yield* sessions.updateMessage(msg)
+
+        const finalizeInterruptedAssistant = Effect.gen(function* () {
+          if (msg.time.completed) return
+          msg.error ??= MessageV2.fromError(new DOMException("Aborted", "AbortError"), {
+            providerID: msg.providerID,
+            aborted: true,
+          })
+          msg.time.completed = Date.now()
+          yield* sessions.updateMessage(msg)
+        })
+
+        const handle = yield* processor
+          .create({
+            assistantMessage: msg,
+            sessionID,
+            model,
+          })
+          .pipe(Effect.onInterrupt(() => finalizeInterruptedAssistant))
+
+        const outcome: "break" | "continue" = yield* Effect.gen(function* () {
+          const lastUserMsg = msgs.findLast((m) => m.info.role === "user")
+          const bypassAgentCheck = lastUserMsg?.parts.some((p) => p.type === "agent") ?? false
+          const promptOps = yield* ops()
+
+          const tools = yield* SessionTools.resolve({
+            agent,
+            session,
+            model,
+            processor: handle,
+            bypassAgentCheck,
+            messages: msgs,
+            promptOps,
+          }).pipe(
+            Effect.provideService(Plugin.Service, plugin),
+            Effect.provideService(Permission.Service, permission),
+            Effect.provideService(ToolRegistry.Service, registry),
+            Effect.provideService(MCP.Service, mcp),
+            Effect.provideService(Truncate.Service, truncate),
+          )
+
+          if (lastUser.format?.type === "json_schema") {
+            tools["StructuredOutput"] = createStructuredOutputTool({
+              schema: lastUser.format.schema,
+              onSuccess(output) {
+                structured = output
+              },
+            })
+          }
+
+          if (step === 1)
+            yield* summary.summarize({ sessionID, messageID: lastUser.id }).pipe(Effect.ignore, Effect.forkIn(scope))
+
+          if (step > 1 && lastFinished) {
+            for (const m of msgs) {
+              if (m.info.role !== "user" || m.info.id <= lastFinished.id) continue
+              for (const p of m.parts) {
+                if (p.type !== "text" || p.ignored || p.synthetic) continue
+                if (!p.text.trim()) continue
+                p.text = [
+                  "<system-reminder>",
+                  "The user sent the following message:",
+                  p.text,
+                  "",
+                  "Please address this message and continue with your tasks.",
+                  "</system-reminder>",
+                ].join("\n")
+              }
+            }
+          }
+
+          yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
+
+          const [skills, env, instructions, modelMsgs] = yield* Effect.all([
+            sys.skills(agent),
+            sys.environment(model),
+            instruction.system().pipe(Effect.orDie),
+            MessageV2.toModelMessagesEffect(msgs, model),
+          ])
+          // get() succeeds with `undefined` when no goal is set, so Effect.option
+          // yields some(undefined); unwrap to a plain value before reading fields.
+          const g = yield* goals.get(sessionID).pipe(Effect.option)
+          const goal = Option.isSome(g) ? g.value : undefined
+          let goalBlock: string | undefined
+          if (goal) {
+            goalBlock = `<session-goal>\ntext: ${goal.text}\n${goal.amendments.length ? `amendments:\n${goal.amendments.map((amendment, index) => `${index + 1}. ${amendment}`).join("\n")}\n` : ""}status: ${goal.status}\n${goal.budgetTokens !== undefined ? `budgetTokens: ${goal.budgetTokens}\n` : ""}${goal.verification ? `verification: ${goal.verification}\n` : ""}This is one persistent goal run. Continue pursuing it autonomously while its status is active. Amendments are control-plane updates to this goal, not new user messages.\n</session-goal>`
+          }
+          const system = [...(goalBlock ? [goalBlock] : []), ...env, ...instructions, ...(skills ? [skills] : [])]
+          const format = lastUser.format ?? { type: "text" as const }
+          if (format.type === "json_schema") system.push(STRUCTURED_OUTPUT_SYSTEM_PROMPT)
+          const started = Date.now()
+          const result = yield* handle.process({
+            user: lastUser,
+            agent,
+            permission: session.permission,
+            sessionID,
+            parentSessionID: session.parentID,
+            system,
+            messages: [...modelMsgs, ...(isLastStep ? [{ role: "assistant" as const, content: MAX_STEPS }] : [])],
+            tools,
+            model,
+            toolChoice: format.type === "json_schema" ? "required" : undefined,
+          })
+
+          if (pursueGoal) {
+            const tokens = handle.message.tokens
+            yield* goals.recordUsage({
+              sessionID,
+              tokens: tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write,
+              durationMs: Date.now() - started,
+            })
+          }
+
+          if (structured !== undefined) {
+            handle.message.structured = structured
+            handle.message.finish = handle.message.finish ?? "stop"
+            yield* sessions.updateMessage(handle.message)
+            return "break" as const
+          }
+
+          const finished = handle.message.finish && !["tool-calls", "unknown"].includes(handle.message.finish)
+          if (finished && !handle.message.error) {
+            // Surface any content-filter finish (e.g. Anthropic stop_reason:
+            // refusal) as an error. These turns may have produced no visible
+            // output at all — previously the session went idle silently — or
+            // partial text that was cut off by the provider's filter.
+            if (handle.message.finish === "content-filter") {
+              handle.message.error = new SessionV1.ContentFilterError({
+                message: "The response was blocked by the provider's content filter",
+              }).toObject()
+              yield* sessions.updateMessage(handle.message)
+              yield* events.publish(Session.Event.Error, { sessionID, error: handle.message.error })
+              return "break" as const
+            }
+            if (format.type === "json_schema") {
+              handle.message.error = new SessionV1.StructuredOutputError({
+                message: "Model did not produce structured output",
+                retries: 0,
+              }).toObject()
+              yield* sessions.updateMessage(handle.message)
+              return "break" as const
+            }
+          }
+
+          if (result === "stop") return pursueGoal ? ("continue" as const) : ("break" as const)
+          if (result === "compact") {
+            yield* compaction.create({
+              sessionID,
+              agent: lastUser.agent,
+              model: lastUser.model,
+              auto: true,
+              overflow: !handle.message.finish,
+            })
+          }
+          return "continue" as const
+        }).pipe(
+          Effect.ensuring(instruction.clear(handle.message.id)),
+          Effect.onInterrupt(() => finalizeInterruptedAssistant),
+        )
+        if (outcome === "break") break
+        continue
+      }
+
+      yield* compaction.prune({ sessionID }).pipe(Effect.ignore, Effect.forkIn(scope))
+      return yield* lastAssistant(sessionID)
+    })
 
     const loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.loop")(function* (
       input: LoopInput,
     ) {
+      if (codex && (yield* codex.get(input.sessionID))) {
+        throw new Error("Codex-bound sessions do not support legacy session loops")
+      }
       return yield* state.ensureRunning(input.sessionID, lastAssistant(input.sessionID), runLoop(input.sessionID))
     })
 
     const pursue: (input: { sessionID: SessionID }) => Effect.Effect<void> = Effect.fn("SessionPrompt.pursue")(
       function* (input) {
+        if (codex && (yield* codex.get(input.sessionID))) {
+          throw new Error("Codex-bound sessions do not support goals")
+        }
         // Only one autonomous pursuit per session at a time.
         if (pursuing.has(input.sessionID)) return
         pursuing.add(input.sessionID)
         yield* Effect.ensuring(
           Effect.gen(function* () {
-            let step = 0
-            while (true) {
-              const goal = yield* goals.get(input.sessionID)
-              // Stop when the goal is gone or no longer active (completed/paused).
-              if (!goal || goal.status !== "active") break
-              // Explicit budgets stop pursuit; omitted budgets are unlimited.
-              if (goal.budgetTokens !== undefined && goal.tokensUsed >= goal.budgetTokens) {
-                yield* goals.pause(input.sessionID)
-                break
-              }
+            const goal = yield* goals.get(input.sessionID)
+            // An inactive goal, such as an explicit user pause or clear, never starts pursuit.
+            if (!goal || goal.status !== "active") return
 
-              const text =
-                step === 0
-                  ? `You are now autonomously pursuing this session's goal:\n\n${goal.text}${goal.amendments.length ? `\n\nAmendments:\n${goal.amendments.map((amendment, index) => `${index + 1}. ${amendment}`).join("\n")}` : ""}\n\nWork toward it using the available tools. When it is fully achieved, call the goal tool with action "complete" and a concise verification of what was accomplished. If you become blocked or need input from the user, call the goal tool with action "pause".`
-                  : `The session goal is not yet complete:\n\n${goal.text}${goal.amendments.length ? `\n\nAmendments:\n${goal.amendments.map((amendment, index) => `${index + 1}. ${amendment}`).join("\n")}` : ""}\n\nKeep working toward it. When it is done, call the goal tool with action "complete" (include a short verification). If you are blocked, call it with action "pause".`
-
-              const start = Date.now()
-              const result = yield* prompt({
+            const user = yield* sessions.findMessage(input.sessionID, (message) => message.info.role === "user")
+            if (Option.isNone(user)) {
+              // Legacy execution derives agent and model selection from a user message.
+              // This synthetic bootstrap is hidden from the chat and is created only once.
+              yield* prompt({
                 sessionID: input.sessionID,
-                parts: [{ type: "text", text }],
-              }).pipe(Effect.catch(() => Effect.succeed(undefined)))
-              // A failed/interrupted turn ends the pursuit rather than spinning.
-              if (!result || (result.info.role === "assistant" && result.info.error)) break
-
-              const info = result.info
-              if (info.role === "assistant" && info.tokens) {
-                const t = info.tokens
-                const used = t.input + t.output + t.reasoning + t.cache.read + t.cache.write
-                yield* goals.recordUsage({ sessionID: input.sessionID, tokens: used, durationMs: Date.now() - start })
-              }
-              step++
+                noReply: true,
+                parts: [
+                  {
+                    type: "text",
+                    text: "Begin the active session goal.",
+                    synthetic: true,
+                  },
+                ],
+              })
             }
+
+            yield* state
+              .ensureRunning(input.sessionID, lastAssistant(input.sessionID), runLoop(input.sessionID, true))
+              .pipe(
+                Effect.asVoid,
+                Effect.catch(() => Effect.void),
+              )
           }),
           Effect.sync(() => pursuing.delete(input.sessionID)),
-        )
+        ).pipe(Effect.catch(() => Effect.void))
       },
     )
 
     const shell: (input: ShellInput) => Effect.Effect<SessionV1.WithParts, Session.BusyError> = Effect.fn(
       "SessionPrompt.shell",
     )(function* (input: ShellInput) {
+      if (codex && (yield* codex.get(input.sessionID))) {
+        throw new Error("Codex-bound sessions do not support shell commands")
+      }
       const ready = yield* Latch.make()
       return yield* state.startShell(input.sessionID, lastAssistant(input.sessionID), shellImpl(input, ready), ready)
     })
 
     const command = Effect.fn("SessionPrompt.command")(function* (input: CommandInput) {
+      if (codex && (yield* codex.get(input.sessionID))) {
+        throw new Error("Codex-bound sessions do not support commands")
+      }
       yield* Effect.logInfo("command", {
         "session.id": input.sessionID,
         command: input.command,
@@ -1654,6 +2041,7 @@ export const defaultLayer = Layer.suspend(() =>
         CrossSpawnSpawner.defaultLayer,
         RuntimeFlags.defaultLayer,
         EventV2Bridge.defaultLayer,
+        CodexSession.layer.pipe(Layer.provide(Database.defaultLayer), Layer.provide(Config.defaultLayer)),
       ),
     ),
   ),
@@ -1790,6 +2178,7 @@ export const node = LayerNode.make(layer, [
   EventV2Bridge.node,
   RuntimeFlags.node,
   Database.node,
+  CodexSession.node,
 ])
 
 export * as SessionPrompt from "./prompt"

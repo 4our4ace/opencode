@@ -43,6 +43,23 @@
 
 ---
 
+## Codex Goals development quick start
+
+This integration uses two sibling checkouts: this OpenCode checkout and the
+[Codex perpetual-goals fork](https://github.com/4our4ace/codex/tree/perpetual-goals).
+On Ubuntu/Debian, install `build-essential`, `pkg-config`, `libssl-dev`, `libcap-dev`, and `bubblewrap`. Install Bun and the Rust toolchain (`cargo`), then run:
+
+```bash
+bun run setup:codex-goals
+bun run dev
+```
+
+The setup command clones the fork into `../codex` when needed, builds its CLI and app server, writes the local ignored `opencode.json`, and opens `codex login`. Pass `--no-login` to defer login, or set `CODEX_FORK_DIR=/absolute/path/to/codex` to use another checkout.
+
+In OpenCode, set a goal with `/goal ship the onboarding flow`; append context later with `/goal amend include the migration guide`.
+
+Manual two-repo alternative: clone the [perpetual-goals branch](https://github.com/4our4ace/codex/tree/perpetual-goals) next to this checkout, build `codex-cli` and `codex-app-server` from `../codex/codex-rs`, then point `opencode.json` at the absolute `target/debug/codex-app-server` path.
+
 ### Installation
 
 ```bash

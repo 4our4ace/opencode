@@ -298,50 +298,45 @@ export function Prompt(props: PromptProps) {
             message: res.data ? `Goal (${res.data.status}): ${res.data.text}` : "No goal set for this session",
             variant: "info",
           })
-          return
+          return true
         }
         case "clear":
           await client.clear({ sessionID }, { throwOnError: true })
           seed(undefined)
           toast.show({ message: "Goal cleared", variant: "info" })
-          return
+          return true
         case "pause":
           seed((await client.update({ sessionID, status: "paused" }, { throwOnError: true })).data)
           toast.show({ message: "Goal paused", variant: "info" })
-          return
+          return true
         case "resume":
           seed((await client.update({ sessionID, status: "active" }, { throwOnError: true })).data)
           toast.show({ message: "Goal resumed", variant: "info" })
-          return
-        case "complete":
-          seed(
-            (await client.update({ sessionID, status: "completed", verification: parsed.verification }, { throwOnError: true })).data,
-          )
-          toast.show({ message: "Goal completed", variant: "info" })
-          return
+          return true
         case "update":
           seed((await client.update({ sessionID, text: parsed.text }, { throwOnError: true })).data)
           toast.show({ message: "Goal updated", variant: "info" })
-          return
+          return true
         case "amend":
           if (!parsed.text) {
             toast.show({ message: 'Usage: /goal amend "additional instruction"', variant: "error" })
-            return
+            return false
           }
           seed((await client.amend({ sessionID, text: parsed.text }, { throwOnError: true })).data)
           toast.show({ message: "Goal amended", variant: "info" })
-          return
+          return true
         case "set":
           if (!parsed.text) {
             toast.show({ message: 'Usage: /goal set "your goal"', variant: "error" })
-            return
+            return false
           }
           seed((await client.set({ sessionID, text: parsed.text }, { throwOnError: true })).data)
           toast.show({ message: "Goal set", variant: "info" })
-          return
+          return true
       }
     } catch (error) {
       toast.show({ title: "Goal command failed", message: errorMessage(error), variant: "error" })
+      return false
     }
   }
 
@@ -1149,7 +1144,10 @@ export function Prompt(props: PromptProps) {
       setStore("mode", "normal")
     } else if (inputText.split(/\s/)[0] === "/goal") {
       move.startSubmit()
-      void runGoalCommand(sessionID, inputText.slice("/goal".length))
+      if (!(await runGoalCommand(sessionID, inputText.slice("/goal".length)))) {
+        if (finishMoveProgress) move.finishSubmit()
+        return false
+      }
     } else if (
       inputText.startsWith("/") &&
       sync.data.command.some((x) => x.name === inputText.split("\n")[0].split(" ")[0].slice(1))

@@ -57,6 +57,7 @@ import { reply, TestLLMServer } from "../lib/llm-server"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
+import { CodexSession } from "../../src/codex/session"
 
 const summary = Layer.succeed(
   SessionSummary.Service,
@@ -213,6 +214,7 @@ function makePrompt(input?: { processor?: "blocking" }) {
     Layer.provideMerge(proc),
     Layer.provideMerge(deps),
   )
+  const native = CodexSession.layer.pipe(Layer.provideMerge(deps))
   return SessionPrompt.layer.pipe(
     Layer.provide(SessionRevert.defaultLayer),
     Layer.provide(Image.defaultLayer),
@@ -227,7 +229,9 @@ function makePrompt(input?: { processor?: "blocking" }) {
     Layer.provide(RuntimeFlags.layer({ experimentalEventSystem: true })),
     Layer.provideMerge(deps),
     Layer.provide(summary),
-    Layer.provide(Goal.defaultLayer),
+    Layer.provideMerge(Goal.defaultLayer),
+    Layer.provide(native),
+    Layer.merge(native),
   )
 }
 
@@ -242,6 +246,7 @@ function makeHttpNoLLMServer(input?: { processor?: "blocking" }) {
 const it = testEffect(makeHttp())
 const noLLMServer = testEffect(makeHttpNoLLMServer())
 const raceNoLLMServer = testEffect(makeHttpNoLLMServer({ processor: "blocking" }))
+const nativeNoLLMServer = testEffect(makeHttpNoLLMServer())
 const unix = process.platform !== "win32" ? it.instance : it.instance.skip
 const unixNoLLMServer = process.platform !== "win32" ? noLLMServer.instance : noLLMServer.instance.skip
 
@@ -452,6 +457,168 @@ noLLMServer.instance(
       if (result.info.role === "assistant") expect(result.info.finish).toBe("stop")
     }),
   { config: cfg },
+)
+
+// Goal pursuit semantics
+
+nativeNoLLMServer.instance(
+  "projects an empty session's native goal activity without dispatching a user turn",
+  () =>
+    Effect.gen(function* () {
+      const trace = `/tmp/opencode-prompt-codex-${process.pid}.log`
+      yield* Effect.promise(() => Bun.write(trace, ""))
+      yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({ title: "Native goal" })
+      const codex = yield* CodexSession.Service
+      yield* codex.bind({ sessionID: chat.id, model: "gpt-5.4", cwd: chat.directory })
+      yield* codex.goalSet({ sessionID: chat.id, objective: "Use the native goal API", status: "active" })
+      const messages = yield* pollWithTimeout(
+        sessions
+          .messages({ sessionID: chat.id })
+          .pipe(
+            Effect.map((messages) =>
+              messages.some((message) => message.info.role === "assistant") ? messages : undefined,
+            ),
+          ),
+        "native goal activity was not projected as assistant output",
+      )
+      const users = messages.filter((message) => message.info.role === "user")
+      expect(users).toHaveLength(1)
+      expect(users[0]?.parts).toMatchObject([{ synthetic: true, ignored: true }])
+      expect(
+        messages.some(
+          (message) => message.info.role === "assistant" && message.parts.some((part) => part.type === "text"),
+        ),
+      ).toBe(true)
+      expect(
+        messages.some(
+          (message) => message.info.role === "assistant" && message.parts.some((part) => part.type === "reasoning"),
+        ),
+      ).toBe(true)
+      expect(
+        messages.some(
+          (message) =>
+            message.info.role === "assistant" &&
+            message.parts.some((part) => part.type === "tool" && part.state.status === "completed"),
+        ),
+      ).toBe(true)
+      expect((yield* Effect.promise(() => Bun.file(trace).text())).includes("turn/start")).toBe(false)
+    }),
+  {
+    config: {
+      codex: {
+        command: [
+          process.execPath,
+          path.join(import.meta.dir, "../fixture/codex-app-server.ts"),
+          "--configured-app-server",
+          "--allow-any-cwd",
+          "--progress",
+          `--trace=/tmp/opencode-prompt-codex-${process.pid}.log`,
+        ],
+      },
+    },
+  },
+)
+
+it.instance(
+  "goal pursuit continues after a model stop until paused",
+  () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const goals = yield* Goal.Service
+      const sessions = yield* Session.Service
+      const gate = yield* Deferred.make<void>()
+      const chat = yield* sessions.create({ title: "Goal pursuit" })
+
+      yield* goals.set({ sessionID: chat.id, text: "Keep working" })
+      yield* llm.text("first turn")
+      yield* llm.hold("second turn", deferredAsPromise(gate))
+
+      const fiber = yield* prompt.pursue({ sessionID: chat.id }).pipe(Effect.forkChild)
+      yield* llm.wait(2)
+      expect((yield* goals.get(chat.id))?.status).toBe("active")
+
+      yield* goals.pause(chat.id)
+      yield* Deferred.succeed(gate, void 0)
+      const exit = yield* Fiber.await(fiber)
+
+      expect(Exit.isSuccess(exit)).toBe(true)
+      expect(yield* llm.calls).toBe(2)
+      expect((yield* goals.get(chat.id))?.status).toBe("paused")
+    }),
+  3_000,
+)
+
+it.instance(
+  "goal pursuit continues after a model stop until cleared",
+  () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const goals = yield* Goal.Service
+      const sessions = yield* Session.Service
+      const gate = yield* Deferred.make<void>()
+      const chat = yield* sessions.create({ title: "Goal pursuit" })
+
+      yield* goals.set({ sessionID: chat.id, text: "Keep working" })
+      yield* llm.text("first turn")
+      yield* llm.hold("second turn", deferredAsPromise(gate))
+
+      const fiber = yield* prompt.pursue({ sessionID: chat.id }).pipe(Effect.forkChild)
+      yield* llm.wait(2)
+      expect((yield* goals.get(chat.id))?.status).toBe("active")
+
+      yield* goals.clear(chat.id)
+      yield* Deferred.succeed(gate, void 0)
+      const exit = yield* Fiber.await(fiber)
+
+      expect(Exit.isSuccess(exit)).toBe(true)
+      expect(yield* llm.calls).toBe(2)
+      expect(yield* goals.get(chat.id)).toBeUndefined()
+    }),
+  3_000,
+)
+
+it.instance(
+  "goal amendments continue the same run without a user message",
+  () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const goals = yield* Goal.Service
+      const sessions = yield* Session.Service
+      const first = yield* Deferred.make<void>()
+      const second = yield* Deferred.make<void>()
+      const chat = yield* sessions.create({ title: "Goal amendment" })
+
+      yield* goals.set({ sessionID: chat.id, text: "Keep working" })
+      yield* llm.hold("first turn", deferredAsPromise(first))
+      yield* llm.hold("second turn", deferredAsPromise(second))
+
+      const fiber = yield* prompt.pursue({ sessionID: chat.id }).pipe(Effect.forkChild)
+      yield* llm.wait(1)
+      yield* goals.amend({ sessionID: chat.id, text: "Add migration coverage" })
+      yield* Deferred.succeed(first, void 0)
+      yield* llm.wait(2)
+
+      const inputs = yield* llm.inputs
+      expect(JSON.stringify(inputs.at(-1))).toContain("Add migration coverage")
+
+      const messages = yield* sessions.messages({ sessionID: chat.id })
+      expect(
+        messages
+          .filter((message) => message.info.role === "user")
+          .flatMap((message) => message.parts)
+          .some((part) => part.type === "text" && part.text.includes("Add migration coverage")),
+      ).toBe(false)
+
+      yield* goals.pause(chat.id)
+      yield* Deferred.succeed(second, void 0)
+      expect(Exit.isSuccess(yield* Fiber.await(fiber))).toBe(true)
+    }),
+  3_000,
 )
 
 it.instance("loop exits without an LLM request for interrupted orphan tool calls", () =>

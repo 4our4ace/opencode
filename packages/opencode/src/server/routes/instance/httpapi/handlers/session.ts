@@ -15,6 +15,9 @@ import { SessionStatus } from "@/session/status"
 import { SessionSummary } from "@/session/summary"
 import { Todo } from "@/session/todo"
 import { Goal } from "@/session/goal"
+import { CodexSession } from "@/codex/session"
+import { CodexAppServer } from "@/codex/app-server"
+import { Config } from "@/config/config"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { Cause, Effect, Option, Schema, Scope } from "effect"
@@ -39,7 +42,7 @@ import {
   SummarizePayload,
   UpdatePayload,
 } from "../groups/session"
-import { notFound, PermissionNotFoundError } from "../errors"
+import { InvalidRequestError, notFound, PermissionNotFoundError } from "../errors"
 import * as SessionError from "./session-errors"
 
 const tryParseJson = (text: string) =>
@@ -61,6 +64,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     const statusSvc = yield* SessionStatus.Service
     const todoSvc = yield* Todo.Service
     const goalSvc = yield* Goal.Service
+    const codex = Option.getOrUndefined(yield* Effect.serviceOption(CodexSession.Service))
+    const config = yield* Config.Service
     const summary = yield* SessionSummary.Service
     const events = yield* EventV2Bridge.Service
     const scope = yield* Scope.Scope
@@ -101,7 +106,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
 
     // Autonomously drive the session toward its active goal in the background so
     // the set/resume request returns immediately. Pursuit is self-guarded against
-    // duplicate runs and stops on complete/pause/budget.
+    // duplicate runs and reloads control-plane goal updates at provider-turn boundaries.
     const startGoalPursuit = (sessionID: SessionID) =>
       promptSvc.pursue({ sessionID }).pipe(
         Effect.catchCause((cause) => Effect.logError("goal pursuit failed", { sessionID, cause })),
@@ -110,6 +115,15 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
 
     const goalGet = Effect.fn("SessionHttpApi.goalGet")(function* (ctx: { params: { sessionID: SessionID } }) {
       yield* requireSession(ctx.params.sessionID)
+      const binding = codex ? yield* codex.get(ctx.params.sessionID).pipe(Effect.orDie) : undefined
+      if (binding && codex) {
+        const native = yield* codex.goalGet(ctx.params.sessionID).pipe(Effect.orDie)
+        if (!native) {
+          yield* goalSvc.clear(ctx.params.sessionID)
+          return null
+        }
+        return yield* projectNativeGoal(ctx.params.sessionID, native)
+      }
       const g = yield* goalSvc.get(ctx.params.sessionID)
       return g ?? null
     })
@@ -118,7 +132,42 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       params: { sessionID: SessionID }
       payload: typeof GoalSetPayload.Type
     }) {
-      yield* requireSession(ctx.params.sessionID)
+      const current = yield* requireSession(ctx.params.sessionID)
+      const binding = codex ? yield* codex.get(ctx.params.sessionID).pipe(Effect.orDie) : undefined
+      if (binding && codex) {
+        return yield* projectNativeGoal(
+          ctx.params.sessionID,
+          yield* codex
+            .goalSet({
+              sessionID: ctx.params.sessionID,
+              objective: ctx.payload.text,
+              status: "active",
+              tokenBudget: ctx.payload.budgetTokens,
+            })
+            .pipe(Effect.orDie),
+        )
+      }
+      const settings = yield* config.get()
+      if (codex && CodexAppServer.command(settings)) {
+        const native = yield* codex
+          .bind({
+            sessionID: ctx.params.sessionID,
+            model: settings.codex?.model ?? "gpt-5.4",
+            cwd: current.directory,
+          })
+          .pipe(
+            Effect.andThen(() =>
+              codex.goalSet({
+                sessionID: ctx.params.sessionID,
+                objective: ctx.payload.text,
+                status: "active",
+                tokenBudget: ctx.payload.budgetTokens,
+              }),
+            ),
+            Effect.mapError((error) => new InvalidRequestError({ message: error.message })),
+          )
+        return yield* projectNativeGoal(ctx.params.sessionID, native)
+      }
       const g = yield* goalSvc.set({
         sessionID: ctx.params.sessionID,
         text: ctx.payload.text,
@@ -133,6 +182,22 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       payload: typeof GoalAmendPayload.Type
     }) {
       yield* requireSession(ctx.params.sessionID)
+      const binding = codex ? yield* codex.get(ctx.params.sessionID).pipe(Effect.orDie) : undefined
+      if (binding && codex) {
+        const native = yield* codex.goalGet(ctx.params.sessionID).pipe(Effect.orDie)
+        if (!native) return yield* notFound("Goal not found")
+        return yield* projectNativeGoal(
+          ctx.params.sessionID,
+          yield* codex
+            .goalSet({
+              sessionID: ctx.params.sessionID,
+              // Codex owns the single objective. Amendments are appended there rather
+              // than becoming OpenCode user messages or a separate native goal.
+              objective: `${native.objective}\n\n${ctx.payload.text}`,
+            })
+            .pipe(Effect.orDie),
+        )
+      }
       const g = yield* goalSvc.amend({ sessionID: ctx.params.sessionID, text: ctx.payload.text })
       if (!g) return yield* notFound("Goal not found")
       // Do not cancel an in-flight turn. An existing pursuit joins this update on
@@ -146,6 +211,29 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       payload: typeof GoalUpdatePayload.Type
     }) {
       yield* requireSession(ctx.params.sessionID)
+      const binding = codex ? yield* codex.get(ctx.params.sessionID).pipe(Effect.orDie) : undefined
+      if (binding && codex) {
+        const native = yield* codex.goalGet(ctx.params.sessionID).pipe(Effect.orDie)
+        if (!native) return yield* notFound("Goal not found")
+        const projected = yield* projectNativeGoal(
+          ctx.params.sessionID,
+          yield* codex
+            .goalSet({
+              sessionID: ctx.params.sessionID,
+              objective: ctx.payload.text,
+              status: ctx.payload.status === "completed" ? "complete" : ctx.payload.status,
+              tokenBudget: ctx.payload.budgetTokens,
+            })
+            .pipe(Effect.orDie),
+        )
+        if (ctx.payload.verification === undefined) return projected
+        const updated = yield* goalSvc.update({
+          sessionID: ctx.params.sessionID,
+          verification: ctx.payload.verification,
+        })
+        if (!updated) return yield* Effect.die("projected Codex goal disappeared")
+        return updated
+      }
       const g = yield* goalSvc.update({
         sessionID: ctx.params.sessionID,
         text: ctx.payload.text,
@@ -168,10 +256,30 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
 
     const goalClear = Effect.fn("SessionHttpApi.goalClear")(function* (ctx: { params: { sessionID: SessionID } }) {
       yield* requireSession(ctx.params.sessionID)
+      const binding = codex ? yield* codex.get(ctx.params.sessionID).pipe(Effect.orDie) : undefined
+      if (binding && codex) {
+        yield* codex.goalClear(ctx.params.sessionID).pipe(Effect.orDie)
+        yield* goalSvc.clear(ctx.params.sessionID)
+        return true
+      }
       yield* promptSvc.cancel(ctx.params.sessionID)
       yield* goalSvc.clear(ctx.params.sessionID)
       return true
     })
+
+    const projectNativeGoal = (sessionID: SessionID, native: CodexAppServer.Goal) =>
+      Effect.gen(function* () {
+        const projected = yield* goalSvc.set({
+          sessionID,
+          text: native.objective,
+          budgetTokens: native.tokenBudget,
+        })
+        const status = native.status === "active" ? "active" : native.status === "complete" ? "completed" : "paused"
+        if (status === "active") return projected
+        const updated = yield* goalSvc.update({ sessionID, status })
+        if (!updated) return yield* Effect.die("projected Codex goal disappeared")
+        return updated
+      })
 
     const diff = Effect.fn("SessionHttpApi.diff")(function* (ctx: {
       params: { sessionID: SessionID }

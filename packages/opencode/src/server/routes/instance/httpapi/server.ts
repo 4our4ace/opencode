@@ -40,6 +40,7 @@ import { SessionStatus } from "@/session/status"
 import { SessionSummary } from "@/session/summary"
 import { Todo } from "@/session/todo"
 import { Goal } from "@/session/goal"
+import { CodexSession } from "@/codex/session"
 import { SessionShare } from "@/share/session"
 import { ShareNext } from "@/share/share-next"
 import { Skill } from "@/skill"
@@ -224,6 +225,7 @@ const app = LayerNode.group([
   Permission.node,
   Todo.node,
   Goal.node,
+  CodexSession.node,
   Session.node,
   SessionProjector.node,
   SessionStatus.node,

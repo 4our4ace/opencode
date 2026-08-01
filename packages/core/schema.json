@@ -1,9 +1,9 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "f1183ec5-851c-418a-907a-54188510d93e",
+  "id": "df91d3f4-e5ad-4798-ac72-78405b8c3743",
   "prevIds": [
-    "169a0f0f-d58f-479f-b024-fa1c7b9a09db"
+    "f1183ec5-851c-418a-907a-54188510d93e"
   ],
   "ddl": [
     {
@@ -51,11 +51,11 @@
       "entityType": "tables"
     },
     {
-      "name": "goal",
+      "name": "goal_amendment",
       "entityType": "tables"
     },
     {
-      "name": "goal_amendment",
+      "name": "goal",
       "entityType": "tables"
     },
     {
@@ -64,6 +64,10 @@
     },
     {
       "name": "part",
+      "entityType": "tables"
+    },
+    {
+      "name": "session_codex_thread",
       "entityType": "tables"
     },
     {
@@ -781,6 +785,46 @@
       "table": "project"
     },
     {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": true,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "goal_amendment"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "session_id",
+      "entityType": "columns",
+      "table": "goal_amendment"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "text",
+      "entityType": "columns",
+      "table": "goal_amendment"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "time_created",
+      "entityType": "columns",
+      "table": "goal_amendment"
+    },
+    {
       "type": "text",
       "notNull": false,
       "autoincrement": false,
@@ -901,46 +945,6 @@
       "table": "goal"
     },
     {
-      "type": "integer",
-      "notNull": true,
-      "autoincrement": true,
-      "default": null,
-      "generated": null,
-      "name": "id",
-      "entityType": "columns",
-      "table": "goal_amendment"
-    },
-    {
-      "type": "text",
-      "notNull": true,
-      "autoincrement": false,
-      "default": null,
-      "generated": null,
-      "name": "session_id",
-      "entityType": "columns",
-      "table": "goal_amendment"
-    },
-    {
-      "type": "text",
-      "notNull": true,
-      "autoincrement": false,
-      "default": null,
-      "generated": null,
-      "name": "text",
-      "entityType": "columns",
-      "table": "goal_amendment"
-    },
-    {
-      "type": "integer",
-      "notNull": true,
-      "autoincrement": false,
-      "default": null,
-      "generated": null,
-      "name": "time_created",
-      "entityType": "columns",
-      "table": "goal_amendment"
-    },
-    {
       "type": "text",
       "notNull": false,
       "autoincrement": false,
@@ -1049,6 +1053,36 @@
       "name": "data",
       "entityType": "columns",
       "table": "part"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "session_id",
+      "entityType": "columns",
+      "table": "session_codex_thread"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "thread_id",
+      "entityType": "columns",
+      "table": "session_codex_thread"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "time_created",
+      "entityType": "columns",
+      "table": "session_codex_thread"
     },
     {
       "type": "text",
@@ -1766,9 +1800,9 @@
       "onUpdate": "NO ACTION",
       "onDelete": "CASCADE",
       "nameExplicit": false,
-      "name": "fk_goal_session_id_session_id_fk",
+      "name": "fk_goal_amendment_session_id_session_id_fk",
       "entityType": "fks",
-      "table": "goal"
+      "table": "goal_amendment"
     },
     {
       "columns": [
@@ -1781,9 +1815,9 @@
       "onUpdate": "NO ACTION",
       "onDelete": "CASCADE",
       "nameExplicit": false,
-      "name": "fk_goal_amendment_session_id_session_id_fk",
+      "name": "fk_goal_session_id_session_id_fk",
       "entityType": "fks",
-      "table": "goal_amendment"
+      "table": "goal"
     },
     {
       "columns": [
@@ -1814,6 +1848,21 @@
       "name": "fk_part_message_id_message_id_fk",
       "entityType": "fks",
       "table": "part"
+    },
+    {
+      "columns": [
+        "session_id"
+      ],
+      "tableTo": "session",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_session_codex_thread_session_id_session_id_fk",
+      "entityType": "fks",
+      "table": "session_codex_thread"
     },
     {
       "columns": [
@@ -2018,20 +2067,20 @@
     },
     {
       "columns": [
-        "session_id"
-      ],
-      "nameExplicit": false,
-      "name": "goal_pk",
-      "table": "goal",
-      "entityType": "pks"
-    },
-    {
-      "columns": [
         "id"
       ],
       "nameExplicit": false,
       "name": "goal_amendment_pk",
       "table": "goal_amendment",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "session_id"
+      ],
+      "nameExplicit": false,
+      "name": "goal_pk",
+      "table": "goal",
       "entityType": "pks"
     },
     {
@@ -2050,6 +2099,15 @@
       "nameExplicit": false,
       "name": "part_pk",
       "table": "part",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "session_id"
+      ],
+      "nameExplicit": false,
+      "name": "session_codex_thread_pk",
+      "table": "session_codex_thread",
       "entityType": "pks"
     },
     {
@@ -2164,20 +2222,6 @@
         {
           "value": "session_id",
           "isExpression": false
-        }
-      ],
-      "isUnique": false,
-      "where": null,
-      "origin": "manual",
-      "name": "goal_session_idx",
-      "entityType": "indexes",
-      "table": "goal"
-    },
-    {
-      "columns": [
-        {
-          "value": "session_id",
-          "isExpression": false
         },
         {
           "value": "id",
@@ -2190,6 +2234,20 @@
       "name": "goal_amendment_session_id_id_idx",
       "entityType": "indexes",
       "table": "goal_amendment"
+    },
+    {
+      "columns": [
+        {
+          "value": "session_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "goal_session_idx",
+      "entityType": "indexes",
+      "table": "goal"
     },
     {
       "columns": [
@@ -2244,6 +2302,20 @@
       "name": "part_session_idx",
       "entityType": "indexes",
       "table": "part"
+    },
+    {
+      "columns": [
+        {
+          "value": "thread_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "session_codex_thread_thread_idx",
+      "entityType": "indexes",
+      "table": "session_codex_thread"
     },
     {
       "columns": [

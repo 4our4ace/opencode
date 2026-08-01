@@ -7,7 +7,6 @@ export type GoalCommand =
   | { readonly action: "set"; readonly text: string }
   | { readonly action: "amend"; readonly text: string }
   | { readonly action: "update"; readonly text: string }
-  | { readonly action: "complete"; readonly verification?: string }
   | { readonly action: "pause" }
   | { readonly action: "resume" }
   | { readonly action: "clear" }
@@ -30,7 +29,6 @@ function stripQuotes(value: string): string {
  *   /goal amend "text"         -> append an amendment
  *   /goal update "text"        -> update
  *   /goal pause | resume       -> pause | resume
- *   /goal complete ["note"]    -> complete (optional verification note)
  *   /goal clear | reset        -> clear
  */
 export function parseGoalCommand(args: string | undefined): GoalCommand {
@@ -40,10 +38,6 @@ export function parseGoalCommand(args: string | undefined): GoalCommand {
   if (lower === "clear" || lower === "reset") return { action: "clear" }
   if (lower === "pause") return { action: "pause" }
   if (lower === "resume") return { action: "resume" }
-  if (lower === "complete" || lower.startsWith("complete ")) {
-    const note = stripQuotes(raw.slice("complete".length).trim())
-    return { action: "complete", verification: note || undefined }
-  }
   if (lower.startsWith("update ")) return { action: "update", text: stripQuotes(raw.slice("update ".length).trim()) }
   if (lower.startsWith("amend ")) return { action: "amend", text: stripQuotes(raw.slice("amend ".length).trim()) }
   const text = lower.startsWith("set ") ? raw.slice("set ".length).trim() : raw

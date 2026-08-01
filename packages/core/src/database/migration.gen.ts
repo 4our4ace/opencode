@@ -39,5 +39,6 @@ export const migrations = (
     import("./migration/20260612174303_project_dir_strategy"),
     import("./migration/20260618064913_cultured_red_wolf"),
     import("./migration/20260731120000_session_goal_amendments"),
+    import("./migration/20260801111610_session-codex-thread"),
   ])
 ).map((module) => module.default) satisfies DatabaseMigration.Migration[]

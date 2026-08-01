@@ -1298,12 +1298,6 @@ function createLayer(input: StreamInput) {
                             case "resume":
                               await goal.update({ sessionID, status: "active" }, { throwOnError: true })
                               return
-                            case "complete":
-                              await goal.update(
-                                { sessionID, status: "completed", verification: parsed.verification },
-                                { throwOnError: true },
-                              )
-                              return
                             case "update":
                               await goal.update({ sessionID, text: parsed.text }, { throwOnError: true })
                               return
